@@ -1,13 +1,30 @@
 <div align="center">
 
-# 🦈 pcap-ai-mcp
+# 🦈 pcap-ai-mcp (deprecated)
 
 **An open-source [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that connects AI assistants to [Pcap AI](https://pcapai.com) — a cloud-based security analysis service for `.pcap` and `.pcapng` network captures.**
 
+[![Status: deprecated](https://img.shields.io/badge/status-deprecated-red.svg)](#deprecated)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](https://www.rust-lang.org)
 
 </div>
+
+---
+
+## Deprecated
+
+> [!WARNING]
+> **Do not use this server.** It is deprecated and unsupported: it gets no fixes or releases, and it may stop working at any time. The Pcap AI API it calls (`/api/v1/mcp`) will be switched off.
+
+**Replacement:** the hosted Pcap AI MCP server. You add it to Claude, ChatGPT, Claude Code, Cursor or VS Code by its URL and sign in with your Pcap AI account; there is nothing to download or build. It is in development, and its link will be added here when it launches.
+
+Until then:
+
+- analyze a capture in the browser at [pcapai.com/analyze-pcap](https://pcapai.com/analyze-pcap);
+- automate uploads with the [REST API](https://pcapai.com/docs/api).
+
+The rest of this README documents the last release (1.1.0) for existing installs.
 
 ---
 
