@@ -1,6 +1,6 @@
 [package]
 name = "pcap-ai-mcp"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "An MCP server that wraps the Pcap AI REST API, enabling AI assistants to analyze local .pcap/.pcapng files."
 license = "MIT"
@@ -32,8 +32,8 @@ path = "src/main.rs"
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 
-# HTTP client with multipart + JSON support
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart", "json", "stream"] }
+# HTTP client with JSON and streaming bodies
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 
 # Serialization / deserialization
 serde = { version = "1", features = ["derive"] }

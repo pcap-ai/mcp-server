@@ -1,6 +1,8 @@
-use crate::types::{CheckResponse, TeaserResponse, UploadResponse};
-use anyhow::{bail, Context, Result};
-use reqwest::multipart;
+use crate::types::{
+    ApiError, CheckResponse, OpenUploadResponse, TeaserResponse, UploadLink, UploadResponse,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,11 +21,26 @@ const INITIAL_BACKOFF_SECS: u64 = 0;
 
 const MAX_BACKOFF_SECS: u64 = 16;
 
+/// How long sending the file to storage may take. The signed link only has to be valid when the
+/// upload starts, so a slow uplink gets far longer than the client's 120 s default.
+const STORAGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// How often to ask again while the server is still checking an upload.
+#[cfg(not(test))]
+const COMPLETE_ATTEMPTS: u32 = 10;
+#[cfg(test)]
+const COMPLETE_ATTEMPTS: u32 = 2;
+
+#[cfg(not(test))]
+const COMPLETE_RETRY_DELAY: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const COMPLETE_RETRY_DELAY: Duration = Duration::from_millis(0);
+
 // ── Core analysis pipeline ───────────────────────────────────────────────────
 
 /// Full analysis pipeline:
 ///   1. Validate file exists and has a .pcap/.pcapng extension.
-///   2. Upload via `POST /upload`.
+///   2. Upload it straight to Pcap AI's storage (`POST /uploads`, `PUT`, `POST /uploads/{id}/complete`).
 ///   3. Poll `GET /check` until completed.
 ///   4. Download the PDF from `GET /download`.
 ///   5. Save the PDF to `<original_dir>/<original_stem>_report.pdf`.
@@ -80,70 +97,158 @@ pub async fn analyze_local_pcap(
 
 // ── Upload ───────────────────────────────────────────────────────────────────
 
-/// Upload a PCAP file using `POST /upload` with multipart/form-data.
-/// Returns the upload `id` to use for polling and download.
-async fn upload_pcap(
+/// Upload a capture in three steps and return the job `id` to use for polling and download:
+///   1. `POST /uploads` with the file's name and size opens an upload and returns a signed
+///      storage link that accepts exactly that many bytes for 15 minutes.
+///   2. `PUT` the file to that link: it goes straight to Pcap AI's storage (Amazon S3).
+///   3. `POST /uploads/{upload_id}/complete` checks the file and starts the analysis.
+pub(crate) async fn upload_pcap(
     client: &reqwest::Client,
     api_key: Option<&str>,
     path: &Path,
     base_url: &str,
 ) -> Result<String> {
-    let file = tokio::fs::File::open(path)
+    let size = tokio::fs::metadata(path)
         .await
-        .with_context(|| format!("Failed to open file: {}", path.display()))?;
-
+        .with_context(|| format!("Failed to read file metadata: {}", path.display()))?
+        .len();
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("upload.pcap")
         .to_owned();
 
-    // Use tokio-util's ReaderStream to stream the file from disk directly to the API
-    // preventing memory exhaustion for large PCAPs.
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let body = reqwest::Body::wrap_stream(stream);
-
-    let part = multipart::Part::stream(body)
-        .file_name(file_name)
-        .mime_str("application/octet-stream")?;
-
-    let form = multipart::Form::new().part("file", part);
-
-    let mut request = client.post(format!("{base_url}/upload")).multipart(form);
-
+    let mut request = client
+        .post(format!("{base_url}/uploads"))
+        .json(&json!({ "name": file_name, "size": size }));
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
+    }
+    let response = request
+        .send()
+        .await
+        .context("Failed to reach Pcap AI upload endpoint")?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(upload_error(status.as_u16(), &body, api_key.is_some()));
+    }
+    let opened: OpenUploadResponse = response
+        .json()
+        .await
+        .context("Upload response was not valid JSON")?;
+
+    eprintln!("[pcap-ai-mcp] Sending {size} bytes to Pcap AI storage...");
+    put_to_storage(client, &opened.upload, path, size).await?;
+
+    complete_upload(client, api_key, &opened.upload_id, base_url).await
+}
+
+/// Stream the file to the signed storage link. The link signs the size, so the request carries
+/// an explicit `Content-Length`: storage refuses a chunked body.
+async fn put_to_storage(
+    client: &reqwest::Client,
+    link: &UploadLink,
+    path: &Path,
+    size: u64,
+) -> Result<()> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("Failed to open file: {}", path.display()))?;
+    let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
+    let method = reqwest::Method::from_bytes(link.method.as_bytes())
+        .with_context(|| format!("Unexpected upload method '{}'", link.method))?;
+
+    let mut request = client
+        .request(method, &link.url)
+        .header(reqwest::header::CONTENT_LENGTH, size)
+        .timeout(STORAGE_UPLOAD_TIMEOUT)
+        .body(body);
+    for (name, value) in &link.headers {
+        request = request.header(name.as_str(), value.as_str());
     }
 
     let response = request
         .send()
         .await
-        .context("Failed to reach Pcap AI upload endpoint")?;
-
+        .context("Failed to send the capture to Pcap AI storage")?;
     let status = response.status();
-
     if status.is_success() {
-        let body: UploadResponse = response
-            .json()
-            .await
-            .context("Upload response was not valid JSON")?;
-        return Ok(body.id);
+        return Ok(());
     }
-
-    // Consume the body for the error message before the match.
     let body = response.text().await.unwrap_or_default();
+    if status.as_u16() == 403 && body.contains("expired") {
+        bail!("The upload link expired before the upload started. Please try again.");
+    }
+    let code = storage_error_code(&body).unwrap_or("no error code");
+    bail!("Pcap AI storage refused the upload (HTTP {status}, {code}). Please try again.")
+}
 
-    match status.as_u16() {
-        413 => bail!("File is too large (HTTP 413). Pcap AI rejected the upload."),
-        429 => bail!("API rate limit exceeded (HTTP 429). Please wait before retrying."),
-        401 => {
-            if api_key.is_some() {
-                bail!("Unauthorized. Please ensure your PCAPAI_API_KEY is valid. Get one at https://pcapai.com/pricing");
-            } else {
-                bail!("Unauthorized. Public Mode is enabled, but the server rejected the upload without an API key. This may be a server configuration issue.");
-            }
+/// Ask the server to check the uploaded file and start the analysis. It answers 409
+/// `upload_checking` while another request is still checking the same upload.
+async fn complete_upload(
+    client: &reqwest::Client,
+    api_key: Option<&str>,
+    upload_id: &str,
+    base_url: &str,
+) -> Result<String> {
+    for attempt in 1..=COMPLETE_ATTEMPTS {
+        let mut request = client.post(format!("{base_url}/uploads/{upload_id}/complete"));
+        if let Some(key) = api_key {
+            request = request.bearer_auth(key);
         }
-        _ => bail!("Upload failed with HTTP {status}: {body}"),
+        let response = request
+            .send()
+            .await
+            .context("Failed to reach Pcap AI upload endpoint")?;
+        let status = response.status();
+        if status.is_success() {
+            let body: UploadResponse = response
+                .json()
+                .await
+                .context("Upload response was not valid JSON")?;
+            return Ok(body.id);
+        }
+        let body = response.text().await.unwrap_or_default();
+        let checking = status.as_u16() == 409
+            && parse_api_error(&body).and_then(|e| e.code).as_deref() == Some("upload_checking");
+        if checking && attempt < COMPLETE_ATTEMPTS {
+            eprintln!("[pcap-ai-mcp] Upload still being checked, asking again...");
+            tokio::time::sleep(COMPLETE_RETRY_DELAY).await;
+            continue;
+        }
+        return Err(upload_error(status.as_u16(), &body, api_key.is_some()));
+    }
+    bail!("Pcap AI kept checking the upload {upload_id}; please try again.")
+}
+
+fn parse_api_error(body: &str) -> Option<ApiError> {
+    serde_json::from_str(body).ok()
+}
+
+/// The `<Code>` of an S3 XML error body.
+fn storage_error_code(body: &str) -> Option<&str> {
+    let start = body.find("<Code>")? + "<Code>".len();
+    let end = body[start..].find("</Code>")? + start;
+    Some(&body[start..end])
+}
+
+fn upload_error(status: u16, body: &str, has_key: bool) -> anyhow::Error {
+    let message = parse_api_error(body)
+        .and_then(|e| e.error)
+        .unwrap_or_default();
+    match status {
+        413 => anyhow!("File is too large (HTTP 413). Pcap AI rejected the upload. {message}"),
+        415 => anyhow!("Pcap AI could not read this file as a capture (HTTP 415). {message}"),
+        429 => anyhow!("API rate limit exceeded (HTTP 429). Please wait before retrying."),
+        401 if has_key => anyhow!(
+            "Unauthorized. Please ensure your PCAPAI_API_KEY is valid. Get one at https://pcapai.com/pricing"
+        ),
+        401 => anyhow!(
+            "Unauthorized. Public Mode is enabled, but the server rejected the upload without an API key. This may be a server configuration issue."
+        ),
+        404 => anyhow!("The upload expired before it was completed (HTTP 404). Please try again."),
+        _ => anyhow!("Upload failed with HTTP {status}: {body}"),
     }
 }
 

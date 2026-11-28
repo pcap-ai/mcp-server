@@ -1,12 +1,42 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 // ── Serde types for the Pcap AI REST API ────────────────────────────────────
 
-/// Response body from `POST /upload`.
+/// Response body from `POST /uploads/{upload_id}/complete`: the analysis job.
 #[derive(Debug, Deserialize)]
 pub struct UploadResponse {
     pub id: String,
+}
+
+/// Response body from `POST /uploads`: where and how to send the file.
+#[derive(Debug, Deserialize)]
+pub struct OpenUploadResponse {
+    pub upload_id: String,
+    pub upload: UploadLink,
+}
+
+/// A signed storage link that accepts the file for a limited time.
+#[derive(Debug, Deserialize)]
+pub struct UploadLink {
+    #[serde(default = "default_upload_method")]
+    pub method: String,
+    pub url: String,
+    /// Headers the request must carry unchanged.
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+fn default_upload_method() -> String {
+    "PUT".to_string()
+}
+
+/// An error body from the Pcap AI API.
+#[derive(Debug, Deserialize)]
+pub struct ApiError {
+    pub error: Option<String>,
+    pub code: Option<String>,
 }
 
 /// Response body from `GET /check`.
