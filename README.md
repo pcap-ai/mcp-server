@@ -16,7 +16,7 @@
 `pcap-ai-mcp` runs as a background process alongside Claude Desktop (or any MCP-compatible client). When you ask Claude to _"analyze this pcap file"_, the server:
 
 1. **Reads** the local `.pcap` or `.pcapng` file from disk.
-2. **Uploads** it to the Pcap AI REST API.
+2. **Uploads** it straight to Pcap AI's encrypted storage (Amazon S3) over TLS, through a short-lived signed link the Pcap AI API issues for that file.
 3. **Polls** for completion with exponential backoff.
 4. **Downloads** the AI-generated PDF security report.
 5. **Saves** the PDF next to the original file (e.g., `capture_report.pdf`).
@@ -88,6 +88,12 @@ Add the following entry under `mcpServers`:
 > **Tip:** Replace `/absolute/path/to/...` with the actual path on your machine.  
 > Run `pwd` inside the cloned repo directory to get it.
 
+To test against another Pcap AI deployment, such as a local stack, set `PCAPAI_API_BASE` (default `https://pcapai.com/api/v1/mcp`):
+
+```bash
+export PCAPAI_API_BASE="http://localhost:8080/api/v1/mcp"
+```
+
 ### 3. Restart Claude Desktop
 
 After saving the config, fully quit and relaunch Claude Desktop. You should see the 🔌 MCP indicator in the interface.
@@ -127,18 +133,23 @@ The server returns clear error messages for common failure cases:
 | File not found   | `File not found: /path/to/file.pcap`                                                      |
 | Wrong extension  | `Only .pcap and .pcapng files are accepted.`                                              |
 | File too large   | `File is too large (HTTP 413). Pcap AI rejected the upload.`                              |
+| Not a capture    | `Pcap AI could not read this file as a capture (HTTP 415).`                               |
+| Link expired     | `The upload link expired before the upload started. Please try again.`                    |
 | Rate limited     | `API rate limit exceeded (HTTP 429). Please wait before retrying.`                        |
 | Unauthorized     | `Unauthorized. Please ensure your PCAPAI_API_KEY is valid. Get one at pcapai.com/pricing` |
-| Analysis timeout | `Analysis timed out after 20 polling attempts…`                                           |
+| Analysis timeout | `Analysis timed out after 50 polling attempts…`                                           |
 
 ---
 
 ## Architecture
 
 ```
-Claude Desktop  ──stdio──►  pcap-ai-mcp  ──HTTPS──►  pcapai.com/api/v1
-                  JSON-RPC 2.0              REST API
+Claude Desktop  ──stdio──►  pcap-ai-mcp  ──HTTPS──►  pcapai.com/api/v1/mcp   open upload, complete, poll
+                  JSON-RPC 2.0               │
+                                             └─HTTPS──►  Amazon S3   PUT the capture to the signed link
 ```
+
+- **Upload**: `POST /uploads` with the file's name and size returns a signed link that accepts exactly that many bytes for 15 minutes; the server streams the file to it with a `PUT`, then `POST /uploads/{upload_id}/complete` starts the analysis. Version 1.0 sent the file to `POST /upload` as multipart form data; that route is deprecated.
 
 - **Transport**: JSON-RPC 2.0 over `stdio` (MCP spec compliant).
 - **HTTP client**: `reqwest` with `rustls` (no OpenSSL dependency).

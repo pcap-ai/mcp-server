@@ -45,7 +45,16 @@ async fn main() -> Result<()> {
         .build()
         .context("Failed to build HTTP client")?;
 
-    run_jsonrpc_loop(http_client, api_key, API_BASE).await
+    // PCAPAI_API_BASE points the server at another Pcap AI deployment (a local test stack).
+    let base_url = std::env::var("PCAPAI_API_BASE")
+        .ok()
+        .filter(|base| !base.trim().is_empty())
+        .unwrap_or_else(|| API_BASE.to_string());
+    if base_url != API_BASE {
+        eprintln!("[pcap-ai-mcp] Using API base {base_url}");
+    }
+
+    run_jsonrpc_loop(http_client, api_key, base_url.trim_end_matches('/')).await
 }
 
 // ── JSON-RPC stdio event loop ────────────────────────────────────────────────
@@ -68,7 +77,7 @@ async fn run_jsonrpc_loop(
             continue;
         }
 
-        eprintln!("[pcap-ai-mcp] <- {}", &line);
+        eprintln!("[pcap-ai-mcp] <- {}", line);
 
         // Parse the incoming JSON-RPC request. On parse failure, send a
         // standard JSON-RPC parse error (-32700).
@@ -108,9 +117,192 @@ mod tests {
     use super::*;
     use crate::api::poll_until_complete;
     use crate::mcp::handle_request;
-    use crate::types::{CheckResponse, UploadResponse};
-    use mockito::Server;
+    use crate::types::{CheckResponse, OpenUploadResponse, UploadResponse};
+    use mockito::{Matcher, Server};
     use serde_json::json;
+
+    /// A temporary capture file with `bytes` bytes; removed by the caller.
+    fn temp_capture(name: &str, bytes: usize) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("{}-{name}", std::process::id()));
+        std::fs::write(&path, vec![0xd4; bytes]).unwrap();
+        path
+    }
+
+    /// Mocks `POST /uploads` answering with a storage link on the same server.
+    async fn mock_open(server: &mut mockito::ServerGuard, size: usize) -> mockito::Mock {
+        let body = json!({
+            "upload_id": "up_1",
+            "upload": {
+                "method": "PUT",
+                "url": format!("{}/storage/incoming/up_1?X-Amz-Signature=abc", server.url()),
+                "headers": {},
+                "expires_at": "2026-12-01T10:15:00+00:00",
+            },
+        });
+        server
+            .mock("POST", "/uploads")
+            .match_body(Matcher::PartialJson(json!({ "size": size })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(body.to_string())
+            .create_async()
+            .await
+    }
+
+    /// 1b. Direct uploads: open, PUT to storage, complete
+    #[tokio::test]
+    async fn test_upload_pcap_opens_puts_and_completes() {
+        let mut server = Server::new_async().await;
+        let client = reqwest::Client::new();
+        let path = temp_capture("three-steps.pcap", 1234);
+
+        let open = mock_open(&mut server, 1234).await;
+        let put = server
+            .mock("PUT", "/storage/incoming/up_1")
+            .match_query(Matcher::UrlEncoded("X-Amz-Signature".into(), "abc".into()))
+            .match_header("content-length", "1234")
+            .match_header("transfer-encoding", Matcher::Missing)
+            .match_header("authorization", Matcher::Missing)
+            .with_status(200)
+            .create_async()
+            .await;
+        let complete = server
+            .mock("POST", "/uploads/up_1/complete")
+            .match_header("authorization", "Bearer key")
+            .with_status(202)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"id": "job_1"}"#)
+            .create_async()
+            .await;
+
+        let result = crate::api::upload_pcap(&client, Some("key"), &path, &server.url()).await;
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(result.unwrap(), "job_1");
+        open.assert_async().await;
+        put.assert_async().await;
+        complete.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_upload_pcap_too_large_is_reported() {
+        let mut server = Server::new_async().await;
+        let client = reqwest::Client::new();
+        let path = temp_capture("too-large.pcap", 10);
+
+        let _open = server
+            .mock("POST", "/uploads")
+            .with_status(413)
+            .with_body(
+                r#"{"error": "File exceeds the 20.0 MB upload limit.", "code": "too_large"}"#,
+            )
+            .create_async()
+            .await;
+
+        let result = crate::api::upload_pcap(&client, None, &path, &server.url()).await;
+        let _ = std::fs::remove_file(&path);
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("File is too large"), "{message}");
+        assert!(message.contains("20.0 MB"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_upload_pcap_expired_link_is_reported() {
+        let mut server = Server::new_async().await;
+        let client = reqwest::Client::new();
+        let path = temp_capture("expired.pcap", 10);
+
+        let _open = mock_open(&mut server, 10).await;
+        let _put = server
+            .mock("PUT", "/storage/incoming/up_1")
+            .match_query(Matcher::Any)
+            .with_status(403)
+            .with_body(
+                "<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>",
+            )
+            .create_async()
+            .await;
+
+        let result = crate::api::upload_pcap(&client, None, &path, &server.url()).await;
+        let _ = std::fs::remove_file(&path);
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("expired"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_upload_pcap_retries_complete_while_checking() {
+        let mut server = Server::new_async().await;
+        let client = reqwest::Client::new();
+        let path = temp_capture("checking.pcap", 10);
+
+        let _open = mock_open(&mut server, 10).await;
+        let _put = server
+            .mock("PUT", "/storage/incoming/up_1")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .create_async()
+            .await;
+        let checking = server
+            .mock("POST", "/uploads/up_1/complete")
+            .with_status(409)
+            .with_body(
+                r#"{"error": "This upload is still being checked.", "code": "upload_checking"}"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let done = server
+            .mock("POST", "/uploads/up_1/complete")
+            .with_status(202)
+            .with_body(r#"{"id": "job_2"}"#)
+            .create_async()
+            .await;
+
+        let result = crate::api::upload_pcap(&client, None, &path, &server.url()).await;
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(result.unwrap(), "job_2");
+        checking.assert_async().await;
+        done.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_upload_pcap_not_a_capture_is_reported() {
+        let mut server = Server::new_async().await;
+        let client = reqwest::Client::new();
+        let path = temp_capture("not-a-capture.pcap", 10);
+
+        let _open = mock_open(&mut server, 10).await;
+        let _put = server
+            .mock("PUT", "/storage/incoming/up_1")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .create_async()
+            .await;
+        let _complete = server
+            .mock("POST", "/uploads/up_1/complete")
+            .with_status(415)
+            .with_body(r#"{"error": "The uploaded file is not a readable PCAP or PCAPNG capture.", "code": "not_a_capture"}"#)
+            .create_async()
+            .await;
+
+        let result = crate::api::upload_pcap(&client, None, &path, &server.url()).await;
+        let _ = std::fs::remove_file(&path);
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("HTTP 415"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_deserialize_open_upload_response() {
+        let json_str = r#"{"upload_id": "up_1", "upload": {"method": "PUT", "url": "https://s3.example/x", "headers": {}, "expires_at": "2026-12-01T10:15:00+00:00"}}"#;
+        let resp: OpenUploadResponse = serde_json::from_str(json_str).unwrap();
+        assert_eq!(resp.upload_id, "up_1");
+        assert_eq!(resp.upload.method, "PUT");
+        assert!(resp.upload.headers.is_empty());
+    }
 
     /// 1. API Contracts (Deserialization)
     #[tokio::test]

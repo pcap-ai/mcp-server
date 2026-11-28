@@ -32,5 +32,6 @@ If your human asks you to write code, refactor, or submit a Pull Request to this
 
 ## 4. Architectural Awareness
 
+- Uploads go straight to Pcap AI storage: `POST /uploads` returns a signed link, the server `PUT`s the file to it (explicit `Content-Length`, its own long timeout), then `POST /uploads/{upload_id}/complete` returns the job ID.
 - The server uses a polling mechanism (`GET /check`) with exponential backoff to wait for the heavy backend workers to process the PCAP files.
 - The heavy PDF generation is decoupled from the initial analysis to save LLM context window tokens and prevent timeouts.
